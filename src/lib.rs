@@ -137,26 +137,9 @@ pub struct GlobalHotKeyManager {
 }
 
 impl GlobalHotKeyManager {
-    /// Creates a manager with keyboard repeat disabled.
-    /// See [`Self::new_with_repeat`] to enable it.
+    /// Creates a global hotkey manager.
     pub fn new() -> crate::Result<Self> {
-        Self::new_with_repeat(false)
-    }
-
-    /// Creates a manager that optionally repeats [`HotKeyState::Pressed`] events
-    /// while a hotkey is held. A hold ends with a single [`HotKeyState::Released`].
-    ///
-    /// Windows and X11 use native keyboard repeats. macOS schedules repeats on
-    /// the main event loop using the system keyboard repeat delay and interval.
-    /// Repeats stop when the hotkey is released, unregistered, or the manager is dropped.
-    ///
-    /// ```no_run
-    /// use global_hotkey::GlobalHotKeyManager;
-    /// let manager = GlobalHotKeyManager::new_with_repeat(true)?;
-    /// # Ok::<(), global_hotkey::Error>(())
-    /// ```
-    pub fn new_with_repeat(repeat: bool) -> crate::Result<Self> {
-        let platform_impl = platform_impl::GlobalHotKeyManager::new(repeat)?;
+        let platform_impl = platform_impl::GlobalHotKeyManager::new()?;
         Ok(Self { platform_impl })
     }
 

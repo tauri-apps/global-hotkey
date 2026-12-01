@@ -33,7 +33,6 @@ use self::ffi::{
 mod ffi;
 
 struct HotKeyManagerState {
-    repeat: bool,
     hotkeys: Mutex<BTreeMap<u32, HotKeyWrapper>>,
     media_hotkeys: Mutex<HashSet<HotKey>>,
 }
@@ -49,9 +48,8 @@ unsafe impl Send for GlobalHotKeyManager {}
 unsafe impl Sync for GlobalHotKeyManager {}
 
 impl GlobalHotKeyManager {
-    pub fn new(repeat: bool) -> crate::Result<Self> {
+    pub fn new() -> crate::Result<Self> {
         let state = Box::new(HotKeyManagerState {
-            repeat,
             hotkeys: Mutex::new(BTreeMap::new()),
             media_hotkeys: Mutex::new(HashSet::new()),
         });
@@ -374,7 +372,7 @@ unsafe extern "C" fn hotkey_handler(
             }
 
             hotkey.pressed = pressed;
-            hotkey.timer = if pressed && manager_state.repeat {
+            hotkey.timer = if pressed && hotkey.hotkey.repeat {
                 Some(RepeatTimer::new(id))
             } else {
                 None
@@ -441,7 +439,7 @@ unsafe extern "C" fn media_key_event_callback(
             let key_flags = data_1 & 0x0000FFFF;
 
             // Media-key events already carry native repeat notifications.
-            if !manager_state.repeat && key_flags & 1 != 0 {
+            if !media_hotkey.repeat && key_flags & 1 != 0 {
                 return ptr::null();
             }
 

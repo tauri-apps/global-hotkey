@@ -24,7 +24,6 @@ const RELEASE_POLL_INTERVAL_MS: u32 = 10;
 
 pub struct GlobalHotKeyManager {
     hwnd: HWND,
-    repeat: bool,
 }
 
 impl Drop for GlobalHotKeyManager {
@@ -34,7 +33,7 @@ impl Drop for GlobalHotKeyManager {
 }
 
 impl GlobalHotKeyManager {
-    pub fn new(repeat: bool) -> crate::Result<Self> {
+    pub fn new() -> crate::Result<Self> {
         let class_name = encode_wide("global_hotkey_app");
         unsafe {
             let hinstance = get_instance_handle();
@@ -75,12 +74,12 @@ impl GlobalHotKeyManager {
                 return Err(crate::Error::OsError(std::io::Error::last_os_error()));
             }
 
-            Ok(Self { hwnd, repeat })
+            Ok(Self { hwnd })
         }
     }
 
     pub fn register(&self, hotkey: HotKey) -> crate::Result<()> {
-        let mut mods = if self.repeat { 0 } else { MOD_NOREPEAT };
+        let mut mods = if hotkey.repeat { 0 } else { MOD_NOREPEAT };
         if hotkey.mods.contains(Modifiers::SHIFT) {
             mods |= MOD_SHIFT;
         }

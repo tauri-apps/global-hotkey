@@ -10,7 +10,7 @@ use crate::hotkey::HotKey;
 pub struct GlobalHotKeyManager {}
 
 impl GlobalHotKeyManager {
-    pub fn new(_repeat: bool) -> crate::Result<Self> {
+    pub fn new() -> crate::Result<Self> {
         Ok(Self {})
     }
 
