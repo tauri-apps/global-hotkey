@@ -139,7 +139,7 @@ impl GlobalHotKeyManager {
             if let Some(pressed_map) = pressed_map.as_mut() {
                 pressed_map.remove(&hotkey.id());
             }
-            KillTimer(self.hwnd, hotkey.id() as usize + 1);
+            KillTimer(self.hwnd, hotkey_id_to_timer_id(hotkey.id()));
         }
 
         Ok(())
@@ -191,9 +191,12 @@ unsafe extern "system" fn global_hotkey_proc(
             let vk = HIWORD(lparam as u32) as i32;
             let first_press = pressed_map.insert(id, vk).is_none();
             if first_press {
-                // Offset the hotkey ID because Win32 requires a nonzero timer ID.
-                // An unmodified Backquote hotkey has ID zero.
-                SetTimer(hwnd, id as usize + 1, RELEASE_POLL_INTERVAL_MS, None);
+                SetTimer(
+                    hwnd,
+                    hotkey_id_to_timer_id(id),
+                    RELEASE_POLL_INTERVAL_MS,
+                    None,
+                );
             }
             GlobalHotKeyEvent::send(GlobalHotKeyEvent {
                 id,
@@ -201,8 +204,7 @@ unsafe extern "system" fn global_hotkey_proc(
             });
         }
         WM_TIMER if wparam != 0 => {
-            // Undo the offset used when creating the timer.
-            let id = (wparam - 1) as u32;
+            let id = timer_id_to_hotkey_id(wparam);
             let pressed_map = &mut *pressed_map;
             let Some(&vk) = pressed_map.get(&id) else {
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -223,6 +225,17 @@ unsafe extern "system" fn global_hotkey_proc(
     }
 
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+// Win32 requires nonzero timer IDs; an unmodified Backquote hotkey has ID zero.
+#[inline]
+const fn hotkey_id_to_timer_id(id: u32) -> usize {
+    id as usize + 1
+}
+
+#[inline]
+const fn timer_id_to_hotkey_id(id: usize) -> u32 {
+    (id - 1) as u32
 }
 
 #[inline(always)]
