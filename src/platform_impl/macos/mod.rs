@@ -479,7 +479,7 @@ impl RepeatTimer {
         let fire_date = NSDate::dateWithTimeIntervalSinceNow(delay);
 
         // The callback captures only the hotkey ID and is sendable.
-        let time = unsafe {
+        let timer = unsafe {
             NSTimer::initWithFireDate_interval_repeats_block(
                 NSTimer::alloc(),
                 &fire_date,
