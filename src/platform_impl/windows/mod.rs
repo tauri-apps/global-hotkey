@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-License-Identifier: MIT
 
-use std::ptr;
+use std::{collections::BTreeMap, ptr};
 
 use keyboard_types::{Code, Modifiers};
 use windows_sys::Win32::{
@@ -10,14 +10,17 @@ use windows_sys::Win32::{
     UI::{
         Input::KeyboardAndMouse::*,
         WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, CW_USEDEFAULT,
-            WM_HOTKEY, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_EX_TRANSPARENT, WS_OVERLAPPED,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, KillTimer,
+            RegisterClassW, SetTimer, SetWindowLongPtrW, CREATESTRUCTW, CW_USEDEFAULT,
+            GWLP_USERDATA, WM_CREATE, WM_HOTKEY, WM_NCCREATE, WM_NCDESTROY, WM_TIMER, WNDCLASSW,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED,
         },
     },
 };
 
 use crate::{hotkey::HotKey, GlobalHotKeyEvent};
+
+const RELEASE_POLL_INTERVAL_MS: u32 = 10;
 
 pub struct GlobalHotKeyManager {
     hwnd: HWND,
@@ -44,6 +47,7 @@ impl GlobalHotKeyManager {
 
             RegisterClassW(&wnd_class);
 
+            let pressed_map = BTreeMap::<u32, i32>::new();
             let hwnd = CreateWindowExW(
                 WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED |
                 // WS_EX_TOOLWINDOW prevents this window from ever showing up in the taskbar, which
@@ -64,7 +68,7 @@ impl GlobalHotKeyManager {
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 hinstance,
-                std::ptr::null_mut(),
+                Box::into_raw(Box::new(pressed_map)) as _,
             );
             if hwnd.is_null() {
                 return Err(crate::Error::OsError(std::io::Error::last_os_error()));
@@ -75,7 +79,7 @@ impl GlobalHotKeyManager {
     }
 
     pub fn register(&self, hotkey: HotKey) -> crate::Result<()> {
-        let mut mods = MOD_NOREPEAT;
+        let mut mods = if hotkey.repeat { 0 } else { MOD_NOREPEAT };
         if hotkey.mods.contains(Modifiers::SHIFT) {
             mods |= MOD_SHIFT;
         }
@@ -127,6 +131,16 @@ impl GlobalHotKeyManager {
         if result == 0 {
             return Err(crate::Error::FailedToUnRegister(hotkey));
         }
+
+        unsafe {
+            let pressed_map =
+                GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut BTreeMap<u32, i32>;
+            if let Some(pressed_map) = pressed_map.as_mut() {
+                pressed_map.remove(&hotkey.id());
+            }
+            KillTimer(self.hwnd, hotkey_id_to_timer_id(hotkey.id()));
+        }
+
         Ok(())
     }
 
@@ -150,28 +164,77 @@ unsafe extern "system" fn global_hotkey_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_HOTKEY {
-        GlobalHotKeyEvent::send(GlobalHotKeyEvent {
-            id: wparam as _,
-            state: crate::HotKeyState::Pressed,
-        });
-        std::thread::spawn(move || loop {
-            let state = GetAsyncKeyState(HIWORD(lparam as u32) as i32);
-            if state == 0 {
+    let pressed_map = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    let pressed_map = match (pressed_map, msg) {
+        (0, WM_NCCREATE) => {
+            let create = &*(lparam as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as _);
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        // Fail creation if the window state was not initialized.
+        (0, WM_CREATE) => return -1,
+        (_, WM_CREATE) => return DefWindowProcW(hwnd, msg, wparam, lparam),
+        (0, _) => return DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => pressed_map as *mut BTreeMap<u32, i32>,
+    };
+
+    match msg {
+        WM_NCDESTROY => {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(pressed_map));
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        WM_HOTKEY => {
+            let id = wparam as u32;
+            let pressed_map = &mut *pressed_map;
+            let vk = HIWORD(lparam as u32) as i32;
+            let first_press = pressed_map.insert(id, vk).is_none();
+            if first_press {
+                SetTimer(
+                    hwnd,
+                    hotkey_id_to_timer_id(id),
+                    RELEASE_POLL_INTERVAL_MS,
+                    None,
+                );
+            }
+            GlobalHotKeyEvent::send(GlobalHotKeyEvent {
+                id,
+                state: crate::HotKeyState::Pressed,
+            });
+        }
+        WM_TIMER if wparam != 0 => {
+            let id = timer_id_to_hotkey_id(wparam);
+            let pressed_map = &mut *pressed_map;
+            let Some(&vk) = pressed_map.get(&id) else {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            };
+
+            let key_state = GetAsyncKeyState(vk);
+            // The high bit is set while the key is down.
+            if key_state & i16::MIN == 0 {
+                pressed_map.remove(&id);
+                KillTimer(hwnd, wparam);
                 GlobalHotKeyEvent::send(GlobalHotKeyEvent {
-                    id: wparam as _,
+                    id,
                     state: crate::HotKeyState::Released,
                 });
-                break;
             }
-            // Sleep to avoid burning a core for the whole hold duration
-            // (e.g. push-to-talk). 50ms keeps release latency imperceptible.
-            // See https://github.com/tauri-apps/global-hotkey/issues/176
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        });
+        }
+        _ => {}
     }
 
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+// Win32 requires nonzero timer IDs; an unmodified Backquote hotkey has ID zero.
+#[inline]
+const fn hotkey_id_to_timer_id(id: u32) -> usize {
+    id as usize + 1
+}
+
+#[inline]
+const fn timer_id_to_hotkey_id(id: usize) -> u32 {
+    (id - 1) as u32
 }
 
 #[inline(always)]

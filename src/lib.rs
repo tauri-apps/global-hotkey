@@ -137,10 +137,10 @@ pub struct GlobalHotKeyManager {
 }
 
 impl GlobalHotKeyManager {
+    /// Creates a global hotkey manager.
     pub fn new() -> crate::Result<Self> {
-        Ok(Self {
-            platform_impl: platform_impl::GlobalHotKeyManager::new()?,
-        })
+        let platform_impl = platform_impl::GlobalHotKeyManager::new()?;
+        Ok(Self { platform_impl })
     }
 
     pub fn register(&self, hotkey: HotKey) -> crate::Result<()> {

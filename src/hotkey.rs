@@ -48,14 +48,33 @@ pub enum HotKeyParseError {
 /// A keyboard shortcut that consists of an optional combination
 /// of modifier keys (provided by [`Modifiers`](crate::hotkey::Modifiers)) and
 /// one key ([`Code`](crate::hotkey::Code)).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy)]
 pub struct HotKey {
     /// The hotkey modifiers.
     pub mods: Modifiers,
     /// The hotkey key.
     pub key: Code,
+    /// Whether holding this hotkey repeats pressed events. Defaults to false.
+    /// This setting does not affect equality or hashing.
+    pub repeat: bool,
     /// The hotkey id.
     pub id: u32,
+}
+
+impl PartialEq for HotKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.mods == other.mods && self.key == other.key && self.id == other.id
+    }
+}
+
+impl Eq for HotKey {}
+
+impl Hash for HotKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.mods.hash(state);
+        self.key.hash(state);
+        self.id.hash(state);
+    }
 }
 
 #[cfg(feature = "serde")]
@@ -85,6 +104,18 @@ impl HotKey {
     /// Creates a new hotkey to define keyboard shortcuts throughout your application.
     /// Only [`Modifiers::ALT`], [`Modifiers::SHIFT`], [`Modifiers::CONTROL`], and [`Modifiers::META`]
     pub fn new(mods: Option<Modifiers>, key: Code) -> Self {
+        Self::new_with_repeat(mods, key, false)
+    }
+
+    /// Creates a hotkey that optionally repeats pressed events while held.
+    /// A hold ends with a single released event. Windows and X11 use native
+    /// repeats; macOS uses the system repeat delay and interval.
+    ///
+    /// ```
+    /// use global_hotkey::hotkey::{HotKey, Code};
+    /// let hotkey = HotKey::new_with_repeat(None, Code::KeyA, true);
+    /// ```
+    pub fn new_with_repeat(mods: Option<Modifiers>, key: Code, repeat: bool) -> Self {
         let mut mods = mods.unwrap_or_else(Modifiers::empty);
 
         #[allow(deprecated)]
@@ -96,6 +127,7 @@ impl HotKey {
         Self {
             mods,
             key,
+            repeat,
             id: (mods.bits() << 16) | key as u32,
         }
     }
@@ -473,6 +505,7 @@ fn test_parse_hotkey() {
         HotKey {
             mods: Modifiers::empty(),
             key: Code::KeyX,
+            repeat: false,
             id: 0,
         }
     );
@@ -482,6 +515,7 @@ fn test_parse_hotkey() {
         HotKey {
             mods: Modifiers::CONTROL,
             key: Code::KeyX,
+            repeat: false,
             id: 0,
         }
     );
@@ -491,6 +525,7 @@ fn test_parse_hotkey() {
         HotKey {
             mods: Modifiers::SHIFT,
             key: Code::KeyC,
+            repeat: false,
             id: 0,
         }
     );
@@ -500,6 +535,7 @@ fn test_parse_hotkey() {
         HotKey {
             mods: Modifiers::SHIFT,
             key: Code::KeyC,
+            repeat: false,
             id: 0,
         }
     );
@@ -509,6 +545,7 @@ fn test_parse_hotkey() {
         HotKey {
             mods: Modifiers::META | Modifiers::CONTROL | Modifiers::SHIFT | Modifiers::ALT,
             key: Code::ArrowUp,
+            repeat: false,
             id: 0,
         }
     );
@@ -517,6 +554,7 @@ fn test_parse_hotkey() {
         HotKey {
             mods: Modifiers::empty(),
             key: Code::Digit5,
+            repeat: false,
             id: 0,
         }
     );
@@ -525,6 +563,7 @@ fn test_parse_hotkey() {
         HotKey {
             mods: Modifiers::empty(),
             key: Code::KeyG,
+            repeat: false,
             id: 0,
         }
     );
@@ -534,6 +573,7 @@ fn test_parse_hotkey() {
         HotKey {
             mods: Modifiers::SHIFT,
             key: Code::F12,
+            repeat: false,
             id: 0,
         }
     );
@@ -546,6 +586,7 @@ fn test_parse_hotkey() {
             #[cfg(not(target_os = "macos"))]
             mods: Modifiers::CONTROL,
             key: Code::Space,
+            repeat: false,
             id: 0,
         }
     );
@@ -574,4 +615,22 @@ fn test_equality() {
             && h4.id() == h5.id()
             && h5.id() != h6.id()
     );
+}
+
+#[test]
+fn repeat_does_not_affect_identity() {
+    use std::collections::HashSet;
+
+    let hotkey = HotKey::new(Some(Modifiers::SHIFT), Code::KeyR);
+    let repeating = HotKey::new_with_repeat(Some(Modifiers::SHIFT), Code::KeyR, true);
+    assert!(!hotkey.repeat);
+    assert!(repeating.repeat);
+    assert_eq!(hotkey, repeating);
+    assert_eq!(hotkey.id(), repeating.id());
+
+    let mut hotkeys = HashSet::new();
+    assert!(hotkeys.insert(repeating));
+    assert!(!hotkeys.insert(hotkey));
+    assert!(hotkeys.get(&hotkey).unwrap().repeat);
+    assert!(hotkeys.remove(&hotkey));
 }

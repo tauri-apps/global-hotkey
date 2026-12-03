@@ -1,11 +1,13 @@
+use block2::RcBlock;
 use keyboard_types::{Code, Modifiers};
-use objc2::{msg_send, rc::Retained, ClassType};
+use objc2::{msg_send, rc::Retained, AnyThread, ClassType};
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventSubtype, NSEventType};
+use objc2_foundation::{NSDate, NSRunLoop, NSRunLoopCommonModes, NSTimer};
 use std::{
     collections::{BTreeMap, HashSet},
     ffi::c_void,
     ptr,
-    sync::{Arc, Mutex},
+    sync::Mutex,
 };
 
 use crate::{
@@ -20,22 +22,26 @@ use crate::{
 };
 
 use self::ffi::{
-    eventHotKeyExistsErr, kEventClassKeyboard, kEventHotKeyExclusive, kEventHotKeyPressed,
-    kEventHotKeyReleased, kEventParamDirectObject, noErr, typeEventHotKeyID, CFMachPortInvalidate,
-    CFMachPortRef, CFRelease, CFRunLoopRemoveSource, CFRunLoopSourceRef, EventHandlerCallRef,
-    EventHandlerRef, EventHotKeyID, EventHotKeyRef, EventRef, EventTypeSpec,
+    eventHotKeyExistsErr, eventNotHandledErr, kEventClassKeyboard, kEventHotKeyExclusive,
+    kEventHotKeyPressed, kEventHotKeyReleased, kEventParamDirectObject, noErr, typeEventHotKeyID,
+    CFMachPortInvalidate, CFMachPortRef, CFRelease, CFRunLoopRemoveSource, CFRunLoopSourceRef,
+    EventHandlerCallRef, EventHandlerRef, EventHotKeyID, EventHotKeyRef, EventRef, EventTypeSpec,
     GetApplicationEventTarget, GetEventKind, GetEventParameter, InstallEventHandler, OSStatus,
     RegisterEventHotKey, RemoveEventHandler, UnregisterEventHotKey,
 };
 
 mod ffi;
 
+struct HotKeyManagerState {
+    hotkeys: Mutex<BTreeMap<u32, HotKeyWrapper>>,
+    media_hotkeys: Mutex<HashSet<HotKey>>,
+}
+
 pub struct GlobalHotKeyManager {
     event_handler_ptr: EventHandlerRef,
-    hotkeys: Mutex<BTreeMap<u32, HotKeyWrapper>>,
+    state: Box<HotKeyManagerState>,
     event_tap: Mutex<Option<CFMachPortRef>>,
     event_tap_source: Mutex<Option<CFRunLoopSourceRef>>,
-    media_hotkeys: Arc<Mutex<HashSet<HotKey>>>,
 }
 
 unsafe impl Send for GlobalHotKeyManager {}
@@ -43,6 +49,10 @@ unsafe impl Sync for GlobalHotKeyManager {}
 
 impl GlobalHotKeyManager {
     pub fn new() -> crate::Result<Self> {
+        let state = Box::new(HotKeyManagerState {
+            hotkeys: Mutex::new(BTreeMap::new()),
+            media_hotkeys: Mutex::new(HashSet::new()),
+        });
         let pressed_event_type = EventTypeSpec {
             eventClass: kEventClassKeyboard,
             eventKind: kEventHotKeyPressed,
@@ -61,7 +71,7 @@ impl GlobalHotKeyManager {
                 Some(hotkey_handler),
                 2,
                 event_types.as_ptr(),
-                std::ptr::null_mut(),
+                &*state as *const HotKeyManagerState as *mut c_void,
                 &mut handler_ref,
             );
 
@@ -74,10 +84,9 @@ impl GlobalHotKeyManager {
 
         Ok(Self {
             event_handler_ptr: ptr,
-            hotkeys: Mutex::new(BTreeMap::new()),
+            state,
             event_tap: Mutex::new(None),
             event_tap_source: Mutex::new(None),
-            media_hotkeys: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
@@ -139,14 +148,19 @@ impl GlobalHotKeyManager {
                 hotkey_ref
             };
 
-            self.hotkeys
-                .lock()
-                .unwrap()
-                .insert(hotkey.id(), HotKeyWrapper { ptr, hotkey });
+            let hotkey_wrapper = HotKeyWrapper {
+                ptr,
+                hotkey,
+                pressed: false,
+                timer: None,
+            };
+
+            let mut hotkeys = self.state.hotkeys.lock().unwrap();
+            hotkeys.insert(hotkey.id(), hotkey_wrapper);
             Ok(())
         } else if is_media_key(hotkey.key) {
             {
-                let mut media_hotkeys = self.media_hotkeys.lock().unwrap();
+                let mut media_hotkeys = self.state.media_hotkeys.lock().unwrap();
                 if !media_hotkeys.insert(hotkey) {
                     return Err(crate::Error::AlreadyRegistered(hotkey));
                 }
@@ -162,12 +176,13 @@ impl GlobalHotKeyManager {
 
     pub fn unregister(&self, hotkey: HotKey) -> crate::Result<()> {
         if is_media_key(hotkey.key) {
-            let mut media_hotkey = self.media_hotkeys.lock().unwrap();
+            let mut media_hotkey = self.state.media_hotkeys.lock().unwrap();
             media_hotkey.remove(&hotkey);
             if media_hotkey.is_empty() {
                 self.stop_watching_media_keys();
             }
-        } else if let Some(hotkeywrapper) = self.hotkeys.lock().unwrap().remove(&hotkey.id()) {
+        } else if let Some(hotkeywrapper) = self.state.hotkeys.lock().unwrap().remove(&hotkey.id())
+        {
             unsafe { self.unregister_hotkey_ptr(hotkeywrapper.ptr, hotkey) }?;
         }
 
@@ -216,7 +231,7 @@ impl GlobalHotKeyManager {
                 CGEventTapOptions::Default,
                 event_mask,
                 media_key_event_callback,
-                Arc::into_raw(self.media_hotkeys.clone()) as *const c_void,
+                &*self.state as *const HotKeyManagerState as *const c_void,
             );
             if tap.is_null() {
                 return Err(crate::Error::FailedToWatchMediaKeyEvent);
@@ -296,9 +311,16 @@ impl From<NX_KEYTYPE> for Code {
 
 impl Drop for GlobalHotKeyManager {
     fn drop(&mut self) {
-        let hotkeys = self.hotkeys.lock().unwrap().clone();
-        for (_, hotkeywrapper) in hotkeys {
-            let _ = self.unregister(hotkeywrapper.hotkey);
+        let hotkeys: Vec<_> = self
+            .state
+            .hotkeys
+            .lock()
+            .unwrap()
+            .values()
+            .map(|entry| entry.hotkey)
+            .collect();
+        for hotkey in hotkeys {
+            let _ = self.unregister(hotkey);
         }
         unsafe {
             RemoveEventHandler(self.event_handler_ptr);
@@ -310,7 +332,7 @@ impl Drop for GlobalHotKeyManager {
 unsafe extern "C" fn hotkey_handler(
     _next_handler: EventHandlerCallRef,
     event: EventRef,
-    _user_data: *mut c_void,
+    user_data: *mut c_void,
 ) -> OSStatus {
     let mut event_hotkey: EventHotKeyID = std::mem::zeroed();
 
@@ -325,20 +347,39 @@ unsafe extern "C" fn hotkey_handler(
     );
 
     if result == noErr as _ {
-        let event_kind = GetEventKind(event);
-        match event_kind {
+        let state = match GetEventKind(event) {
             #[allow(non_upper_case_globals)]
-            kEventHotKeyPressed => GlobalHotKeyEvent::send(GlobalHotKeyEvent {
-                id: event_hotkey.id,
-                state: crate::HotKeyState::Pressed,
-            }),
+            kEventHotKeyPressed => crate::HotKeyState::Pressed,
             #[allow(non_upper_case_globals)]
-            kEventHotKeyReleased => GlobalHotKeyEvent::send(GlobalHotKeyEvent {
-                id: event_hotkey.id,
-                state: crate::HotKeyState::Released,
-            }),
-            _ => {}
+            kEventHotKeyReleased => crate::HotKeyState::Released,
+            _ => return eventNotHandledErr,
         };
+
+        let id = event_hotkey.id;
+
+        // Application callbacks may unregister the hotkey, so release the map lock
+        // before dispatching.
+        {
+            let manager_state = &*(user_data as *const HotKeyManagerState);
+            let mut hotkeys = manager_state.hotkeys.lock().unwrap();
+            let Some(hotkey) = hotkeys.get_mut(&id) else {
+                return eventNotHandledErr;
+            };
+
+            let pressed = state == crate::HotKeyState::Pressed;
+            if hotkey.pressed == pressed {
+                return noErr as _;
+            }
+
+            hotkey.pressed = pressed;
+            hotkey.timer = if pressed && hotkey.hotkey.repeat {
+                Some(RepeatTimer::new(id))
+            } else {
+                None
+            };
+        }
+
+        GlobalHotKeyEvent::send(GlobalHotKeyEvent { id, state });
     }
 
     noErr as _
@@ -386,11 +427,22 @@ unsafe extern "C" fn media_key_event_callback(
         // Generate hotkey for matching
         let hotkey = HotKey::new(Some(mods), nx_keytype.into());
 
-        // Prevent Arc been releaded after callback returned
-        let media_hotkeys = &*(user_info as *const Mutex<HashSet<HotKey>>);
+        let manager_state = &*(user_info as *const HotKeyManagerState);
+        let media_hotkey = manager_state
+            .media_hotkeys
+            .lock()
+            .unwrap()
+            .get(&hotkey)
+            .copied();
 
-        if let Some(media_hotkey) = media_hotkeys.lock().unwrap().get(&hotkey) {
+        if let Some(media_hotkey) = media_hotkey {
             let key_flags = data_1 & 0x0000FFFF;
+
+            // Media-key events already carry native repeat notifications.
+            if !media_hotkey.repeat && key_flags & 1 != 0 {
+                return ptr::null();
+            }
+
             let is_pressed: bool = ((key_flags & 0xFF00) >> 8) == 0xA;
             GlobalHotKeyEvent::send(GlobalHotKeyEvent {
                 id: media_hotkey.id(),
@@ -408,10 +460,50 @@ unsafe extern "C" fn media_key_event_callback(
     event
 }
 
-#[derive(Clone, Copy, Debug)]
+struct RepeatTimer(Retained<NSTimer>);
+
+impl RepeatTimer {
+    fn new(id: u32) -> Self {
+        let delay = NSEvent::keyRepeatDelay();
+        let interval = NSEvent::keyRepeatInterval();
+
+        let callback = RcBlock::new(move |_timer: std::ptr::NonNull<NSTimer>| {
+            GlobalHotKeyEvent::send(GlobalHotKeyEvent {
+                id,
+                state: crate::HotKeyState::Pressed,
+            });
+        });
+
+        let fire_date = NSDate::dateWithTimeIntervalSinceNow(delay);
+
+        // The callback captures only the hotkey ID and is sendable.
+        let timer = unsafe {
+            NSTimer::initWithFireDate_interval_repeats_block(
+                NSTimer::alloc(),
+                &fire_date,
+                interval,
+                true,
+                &callback,
+            )
+        };
+
+        unsafe { NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
+
+        Self(timer)
+    }
+}
+
+impl Drop for RepeatTimer {
+    fn drop(&mut self) {
+        self.0.invalidate();
+    }
+}
+
 struct HotKeyWrapper {
     ptr: EventHotKeyRef,
     hotkey: HotKey,
+    pressed: bool,
+    timer: Option<RepeatTimer>,
 }
 
 // can be found in https://github.com/phracker/MacOSX-SDKs/blob/master/MacOSX10.6.sdk/System/Library/Frameworks/Carbon.framework/Versions/A/Frameworks/HIToolbox.framework/Versions/A/Headers/Events.h

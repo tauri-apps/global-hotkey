@@ -30,7 +30,7 @@ pub struct GlobalHotKeyManager {
 impl GlobalHotKeyManager {
     pub fn new() -> crate::Result<Self> {
         let (thread_tx, thread_rx) = unbounded();
-        std::thread::spawn(|| {
+        std::thread::spawn(move || {
             if let Err(_err) = events_processor(thread_rx) {
                 #[cfg(feature = "tracing")]
                 tracing::error!("{}", _err);
@@ -177,6 +177,7 @@ fn register_hotkey(
                 id: hotkey.id(),
                 mods,
                 pressed: false,
+                repeat: hotkey.repeat,
             };
             entry.push(state);
             Ok(())
@@ -219,6 +220,7 @@ fn unregister_hotkey(
 }
 
 struct HotKeyState {
+    repeat: bool,
     id: u32,
     pressed: bool,
     mods: ModMask,
@@ -264,7 +266,7 @@ fn events_processor(thread_rx: Receiver<ThreadMessage>) -> Result<(), String> {
 
                     if let Some(entry) = hotkeys.get_mut(&keycode) {
                         for state in entry {
-                            if event_mods == state.mods && !state.pressed {
+                            if event_mods == state.mods && (state.repeat || !state.pressed) {
                                 GlobalHotKeyEvent::send(GlobalHotKeyEvent {
                                     id: state.id,
                                     state: crate::HotKeyState::Pressed,
