@@ -11,6 +11,15 @@ documentation = "https://docs.rs/global-hotkey"
 categories = ["gui"]
 rust-version = "1.77"
 
+[package.metadata.docs.rs]
+all-features = true
+default-target = "x86_64-unknown-linux-gnu"
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "x86_64-pc-windows-msvc",
+  "aarch64-apple-darwin",
+]
+
 [features]
 serde = ["dep:serde"]
 tracing = ["dep:tracing"]
