@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.11.0]
+
+- [`064092c`](https://www.github.com/tauri-apps/global-hotkey/commit/064092c1146f31ab4504f98a6027ccabba737999) ([#238](https://www.github.com/tauri-apps/global-hotkey/pull/238) by [@amrbashir](https://www.github.com/tauri-apps/global-hotkey/../../amrbashir)) Build docs.rs documentation with all features for Linux, Windows, and macOS.
+- [`a3b7acd`](https://www.github.com/tauri-apps/global-hotkey/commit/a3b7acda2507e21859305b62139aa9b7704eb4fb) ([#236](https://www.github.com/tauri-apps/global-hotkey/pull/236) by [@amrbashir](https://www.github.com/tauri-apps/global-hotkey/../../amrbashir)) Add HotKey::new_with_repeat to opt individual hotkeys into repeated pressed events while held on Windows, macOS, and X11, using the system keyboard repeat settings.
+
 ## [0.10.0]
 
 - [`c0fb67a`](https://www.github.com/tauri-apps/global-hotkey/commit/c0fb67af3349770d81e1a50a514056e31cee3f64) ([#229](https://www.github.com/tauri-apps/global-hotkey/pull/229) by [@mrrobertkent](https://www.github.com/tauri-apps/global-hotkey/../../mrrobertkent)) On macOS, register hotkeys exclusively and return `Error::AlreadyRegistered` when a hotkey is already taken. Previously, registration could succeed even though the hotkey would never fire.
