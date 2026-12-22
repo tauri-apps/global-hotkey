@@ -527,13 +527,93 @@ fn keysym_to_keycode(conn: &RustConnection, keysym: RawKeysym) -> Result<Option<
         .reply()
         .map_err(|err| err.to_string())?;
 
-    let keysyms_per_keycode = mapping.keysyms_per_keycode as usize;
+    Ok(find_keycode_in_mapping(
+        &mapping.keysyms,
+        mapping.keysyms_per_keycode,
+        min_keycode,
+        keysym,
+    ))
+}
 
-    for (i, keysyms) in mapping.keysyms.chunks(keysyms_per_keycode).enumerate() {
-        if keysyms.contains(&keysym) {
-            return Ok(Some(min_keycode + i as u8));
-        }
+fn find_keycode_in_mapping(
+    keysyms: &[RawKeysym],
+    keysyms_per_keycode: u8,
+    min_keycode: Keycode,
+    keysym: RawKeysym,
+) -> Option<Keycode> {
+    let keysyms_per_keycode = keysyms_per_keycode as usize;
+    if keysyms_per_keycode == 0 {
+        return None;
     }
 
-    Ok(None)
+    // Search column by column (level/group) instead of keycode by keycode, the
+    // same order `XKeysymToKeycode` uses, so a key that produces the keysym
+    // without modifiers in the first group wins over a key that only produces
+    // it in another group or level (e.g. `grave` on AltGr+7 in Serbian Latin).
+    (0..keysyms_per_keycode).find_map(|column| {
+        keysyms
+            .chunks(keysyms_per_keycode)
+            .position(|keysyms| keysyms.get(column) == Some(&keysym))
+            .map(|i| min_keycode + i as u8)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NO_SYMBOL: RawKeysym = 0;
+
+    #[test]
+    fn keysym_on_base_level_wins_over_earlier_keycode_in_other_group() {
+        // `xmodmap -pke` excerpt from a `us,rs(latin)` setup, where `grave`
+        // is also reachable via AltGr+7 on the Serbian Latin layout.
+        // keycode 16 = 7 ampersand 7 slash dead_grave NoSymbol 7 slash dead_grave grave 7 ampersand
+        // keycode 49 = grave asciitilde grave asciitilde degree notsign grave asciitilde notsign notsign grave asciitilde
+        use xkeysym::key::*;
+        let min_keycode = 16;
+        let per_keycode = 12;
+        let mut keysyms = vec![NO_SYMBOL; per_keycode * (49 - 16 + 1)];
+        let k16 = [
+            _7, ampersand, _7, slash, dead_grave, NO_SYMBOL, _7, slash, dead_grave, grave, _7,
+            ampersand,
+        ];
+        let k49 = [
+            grave, asciitilde, grave, asciitilde, degree, notsign, grave, asciitilde, notsign,
+            notsign, grave, asciitilde,
+        ];
+        keysyms[..per_keycode].copy_from_slice(&k16);
+        keysyms[(49 - 16) * per_keycode..].copy_from_slice(&k49);
+
+        assert_eq!(
+            find_keycode_in_mapping(&keysyms, per_keycode as u8, min_keycode, grave),
+            Some(49)
+        );
+        assert_eq!(
+            find_keycode_in_mapping(&keysyms, per_keycode as u8, min_keycode, _7),
+            Some(16)
+        );
+    }
+
+    #[test]
+    fn keysym_only_on_higher_level_is_still_found() {
+        let keysyms = [
+            xkeysym::key::a,
+            xkeysym::key::A,
+            xkeysym::key::b,
+            xkeysym::key::B,
+        ];
+        assert_eq!(
+            find_keycode_in_mapping(&keysyms, 2, 38, xkeysym::key::B),
+            Some(39)
+        );
+        assert_eq!(
+            find_keycode_in_mapping(&keysyms, 2, 38, xkeysym::key::c),
+            None
+        );
+        assert_eq!(
+            find_keycode_in_mapping(&keysyms, 0, 38, xkeysym::key::a),
+            None
+        );
+    }
 }
