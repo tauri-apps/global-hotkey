@@ -37,7 +37,7 @@ pub const CMD_OR_CTRL: Modifiers = Modifiers::CONTROL;
 
 #[derive(thiserror::Error, Debug)]
 pub enum HotKeyParseError {
-    #[error("Couldn't recognize \"{0}\" as a valid key for hotkey, if you feel like it should be, please report this to https://github.com/tauri-apps/muda")]
+    #[error("Couldn't recognize \"{0}\" as a valid key for hotkey, if you feel like it should be, please report this to https://github.com/tauri-apps/global-hotkey/issues")]
     UnsupportedKey(String),
     #[error("Found empty token while parsing hotkey: {0}")]
     EmptyToken(String),
