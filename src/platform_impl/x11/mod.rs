@@ -117,19 +117,9 @@ fn register_hotkey(
     hotkeys: &mut BTreeMap<Keycode, Vec<HotKeyState>>,
     hotkey: HotKey,
 ) -> crate::Result<()> {
-    let (mods, key) = (
-        modifiers_to_x11_mods(hotkey.mods),
-        keycode_to_x11_keysym(hotkey.key),
-    );
+    let mods = modifiers_to_x11_mods(hotkey.mods);
 
-    let Some(key) = key else {
-        return Err(Error::FailedToRegister(format!(
-            "Unknown scancode for key: {}",
-            hotkey.key
-        )));
-    };
-
-    let keycode = keysym_to_keycode(conn, key).map_err(Error::FailedToRegister)?;
+    let keycode = resolve_keycode(conn, hotkey.key).map_err(Error::FailedToRegister)?;
 
     let Some(keycode) = keycode else {
         return Err(Error::FailedToRegister(format!(
@@ -193,16 +183,10 @@ fn unregister_hotkey(
     hotkeys: &mut BTreeMap<Keycode, Vec<HotKeyState>>,
     hotkey: HotKey,
 ) -> crate::Result<()> {
-    let (modifiers, key) = (
-        modifiers_to_x11_mods(hotkey.mods),
-        keycode_to_x11_keysym(hotkey.key),
-    );
+    let modifiers = modifiers_to_x11_mods(hotkey.mods);
 
-    let Some(key) = key else {
-        return Err(Error::FailedToUnRegister(hotkey));
-    };
-
-    let keycode = keysym_to_keycode(conn, key).map_err(|_err| Error::FailedToUnRegister(hotkey))?;
+    let keycode =
+        resolve_keycode(conn, hotkey.key).map_err(|_err| Error::FailedToUnRegister(hotkey))?;
 
     let Some(keycode) = keycode else {
         return Err(Error::FailedToUnRegister(hotkey));
@@ -536,4 +520,111 @@ fn keysym_to_keycode(conn: &RustConnection, keysym: RawKeysym) -> Result<Option<
     }
 
     Ok(None)
+}
+
+/// Finds the X11 keycode for a [`Code`].
+///
+/// [`Code`] names a physical key position, so keys whose meaning depends on
+/// the keyboard layout (letters, digits, punctuation) are looked up by their
+/// XKB key name, which is also positional. Looking them up by keysym instead
+/// would pick whichever key produces the US character in the active layout,
+/// e.g. `Code::Backslash` would grab the German `ß` key (`AltGr+ß` gives `\`)
+/// instead of the `#` key in that position.
+fn resolve_keycode(conn: &RustConnection, key: Code) -> Result<Option<Keycode>, String> {
+    if let Some(name) = code_to_xkb_key_name(key) {
+        if let Some(keycode) = xkb_key_name_to_keycode(conn, name)? {
+            return Ok(Some(keycode));
+        }
+    }
+
+    match keycode_to_x11_keysym(key) {
+        Some(keysym) => keysym_to_keycode(conn, keysym),
+        None => Err(format!("Unknown scancode for key: {key}")),
+    }
+}
+
+/// XKB key names of the layout-dependent keys, as used by the `evdev` and
+/// `xfree86` keycode sets.
+fn code_to_xkb_key_name(key: Code) -> Option<&'static [u8; 4]> {
+    Some(match key {
+        Code::Backquote => b"TLDE",
+        Code::Digit1 => b"AE01",
+        Code::Digit2 => b"AE02",
+        Code::Digit3 => b"AE03",
+        Code::Digit4 => b"AE04",
+        Code::Digit5 => b"AE05",
+        Code::Digit6 => b"AE06",
+        Code::Digit7 => b"AE07",
+        Code::Digit8 => b"AE08",
+        Code::Digit9 => b"AE09",
+        Code::Digit0 => b"AE10",
+        Code::Minus => b"AE11",
+        Code::Equal => b"AE12",
+        Code::KeyQ => b"AD01",
+        Code::KeyW => b"AD02",
+        Code::KeyE => b"AD03",
+        Code::KeyR => b"AD04",
+        Code::KeyT => b"AD05",
+        Code::KeyY => b"AD06",
+        Code::KeyU => b"AD07",
+        Code::KeyI => b"AD08",
+        Code::KeyO => b"AD09",
+        Code::KeyP => b"AD10",
+        Code::BracketLeft => b"AD11",
+        Code::BracketRight => b"AD12",
+        Code::KeyA => b"AC01",
+        Code::KeyS => b"AC02",
+        Code::KeyD => b"AC03",
+        Code::KeyF => b"AC04",
+        Code::KeyG => b"AC05",
+        Code::KeyH => b"AC06",
+        Code::KeyJ => b"AC07",
+        Code::KeyK => b"AC08",
+        Code::KeyL => b"AC09",
+        Code::Semicolon => b"AC10",
+        Code::Quote => b"AC11",
+        Code::Backslash => b"BKSL",
+        Code::IntlBackslash => b"LSGT",
+        Code::KeyZ => b"AB01",
+        Code::KeyX => b"AB02",
+        Code::KeyC => b"AB03",
+        Code::KeyV => b"AB04",
+        Code::KeyB => b"AB05",
+        Code::KeyN => b"AB06",
+        Code::KeyM => b"AB07",
+        Code::Comma => b"AB08",
+        Code::Period => b"AB09",
+        Code::Slash => b"AB10",
+        _ => return None,
+    })
+}
+
+fn xkb_key_name_to_keycode(
+    conn: &RustConnection,
+    name: &[u8; 4],
+) -> Result<Option<Keycode>, String> {
+    let reply = xkb::ConnectionExt::xkb_get_names(
+        conn,
+        xkb::ID::USE_CORE_KBD.into(),
+        xkb::NameDetail::KEY_NAMES | xkb::NameDetail::KEY_ALIASES,
+    )
+    .map_err(|err| err.to_string())?
+    .reply()
+    .map_err(|err| err.to_string())?;
+
+    let list = reply.value_list;
+    // ISO keyboards name the key next to Enter `AC12`, an alias of `BKSL`.
+    let real_name = list
+        .key_aliases
+        .iter()
+        .flatten()
+        .find(|alias| &alias.alias == name)
+        .map_or(name, |alias| &alias.real);
+
+    Ok(list
+        .key_names
+        .iter()
+        .flatten()
+        .position(|key| &key.name == real_name)
+        .map(|i| reply.first_key + i as u8))
 }
